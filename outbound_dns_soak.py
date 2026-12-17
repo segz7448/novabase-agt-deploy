@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +20,54 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from smoke import HOST, Instance, expect
 from outbound_dns_smoke import SMTP, ephemeral_port, start_server, wait_for
+
+
+class SoakJournal:
+    """Only fixed statuses and counters: never account, request, or mail data."""
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        self.last_emit = 0.0
+        self.child_pid = None
+        self.phase = 'launch'
+        self.started = time.monotonic()
+        self.path = self.directory/'events.jsonl'
+        try:
+            fd=os.open(self.directory/'started',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+        except FileExistsError:
+            self.fresh=False
+        else:
+            with os.fdopen(fd,'w') as f:
+                f.write(f'{os.getpid()}\n'); f.flush(); os.fsync(f.fileno())
+            fd=os.open(self.directory,os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+            self.fresh=True
+
+    def write(self,event,**fields):
+        record={'event':event,'wrapper_pid':os.getpid(),'nova_pid':self.child_pid,'phase':self.phase,
+                'epoch':int(time.time()),'elapsed':round(time.monotonic()-self.started,2),**fields}
+        fd=os.open(self.path,os.O_CREAT|os.O_APPEND|os.O_WRONLY,0o600)
+        with os.fdopen(fd,'w') as f:
+            f.write(json.dumps(record,sort_keys=True,separators=(',',':'))+'\n');f.flush();os.fsync(f.fileno())
+
+    def green(self):
+        tick=time.monotonic()
+        if tick-self.last_emit>=10:
+            self.write('health',http=200)
+            self.last_emit=tick
+
+    def terminal(self,exit_code):
+        tmp=self.directory/f'.result-{os.getpid()}'
+        with tmp.open('x') as f:
+            json.dump({'exit_code':exit_code,'wrapper_pid':os.getpid(),'nova_pid':self.child_pid},f,sort_keys=True)
+            f.flush();os.fsync(f.fileno())
+        tmp.replace(self.directory/'terminal.json')
+        fd=os.open(self.directory,os.O_RDONLY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+        self.write('shell_equivalent_exit',exit_code=exit_code)
+
 
 
 class ResolverFixture:
@@ -124,7 +174,7 @@ def submit_fixture_mail(port, path, email_address, health, *, wait=time.sleep, c
                 if remaining>0:wait(min(5,remaining))
 
 
-def main(binary, seconds, cycle_seconds):
+def main(binary, seconds, cycle_seconds, journal=None):
     binary = Path(binary).resolve(strict=True)
     with contextlib.ExitStack() as scope:
         temp = scope.enter_context(tempfile.TemporaryDirectory(prefix='nova-agt-soak-'))
@@ -153,8 +203,12 @@ def main(binary, seconds, cycle_seconds):
                 p.wait(timeout=10)
         scope.callback(stop)
         initial_pid = p.pid
+        if journal:
+            journal.child_pid=initial_pid; journal.write('child_started')
         def health(ready=False):
-            expect(p.poll() is None and p.pid == initial_pid, 'NovaBase process exited or restarted')
+            child_result=p.poll()
+            if child_result is not None and journal:journal.write('child_exit',exit_code=child_result)
+            expect(child_result is None and p.pid == initial_pid, 'NovaBase process exited or restarted')
             try:
                 result = api.request('GET', '/api/health')
             except OSError:
@@ -162,6 +216,7 @@ def main(binary, seconds, cycle_seconds):
                     return False
                 raise
             expect(result['code'] == 200, 'health went non-green')
+            if journal:journal.green()
             return True
         wait_for(lambda: health(True), 20)
         token = api.auth('_superusers', admin_addr, password)
@@ -198,11 +253,13 @@ def main(binary, seconds, cycle_seconds):
                 expect(subject in smtp.delivered[address], 'unexpected fixture message type')
         began = time.monotonic()
         cycle = 0
+        if journal:journal.write('soak_start',requested_seconds=seconds)
         print(f'AGT_SOAK_START pid={initial_pid} requested_seconds={seconds}', flush=True)
         try:
             while time.monotonic()-began < seconds:
                 cycle += 1
                 next_cycle = time.monotonic()+cycle_seconds
+                if journal:journal.phase='outage';journal.write('cycle_phase',cycle=cycle)
                 primary.set_mode('fail'); secondary.set_mode('fail')
                 set_host(f'outage-{cycle}.smtp.novabase.test')
                 old = primary.read('udp')
@@ -211,6 +268,7 @@ def main(binary, seconds, cycle_seconds):
                 wait_for(lambda: primary.read('udp') > old and admin_health()['smtp']['status'] == 'unreachable', 12)
                 health()
 
+                if journal:journal.phase='resolver_failover';journal.write('cycle_phase',cycle=cycle)
                 recovered = secondary.read('udp_answered')
                 primary.set_mode('fail'); secondary.set_mode('ok')
                 set_host(f'failover-{cycle}.smtp.novabase.test')
@@ -218,6 +276,7 @@ def main(binary, seconds, cycle_seconds):
                 expect(secondary.read('udp_answered') > recovered, 'secondary did not answer during failover')
                 expect(admin_health()['smtp']['status'] == 'reachable', 'SMTP did not recover on failover')
 
+                if journal:journal.phase='tcp_recovery';journal.write('cycle_phase',cycle=cycle)
                 tcp_before = primary.read('tcp_answered')
                 udp_before = primary.read('udp')
                 primary.set_mode('tcp-only'); secondary.set_mode('fail')
@@ -227,6 +286,7 @@ def main(binary, seconds, cycle_seconds):
                        'did not fall back from blocked UDP to TCP')
                 expect(admin_health()['smtp']['status'] == 'reachable', 'SMTP did not recover via TCP')
                 health()
+                if journal:journal.phase='healthy_between_cycles';journal.write('cycle_pass',cycle=cycle,logins=6,failover=True,tcp=True,verification_retry=True,reset_retry=True)
                 print(f'AGT_SOAK_CYCLE {cycle} pid={initial_pid} logins=6 failover=pass tcp=pass verification_retry=pass reset_retry=pass',flush=True)
                 while time.monotonic() < next_cycle and time.monotonic()-began < seconds:
                     health()
@@ -236,8 +296,10 @@ def main(binary, seconds, cycle_seconds):
             log = logpath.read_text(errors='replace')
             expect(all(m not in log for m in ('smtp-fixture-sensitive-marker',password,'confirm-password-reset/',
                                              'confirm-verification/', 'panic:', 'fatal error:')), 'log safety check failed')
+            if journal:journal.phase='complete';journal.write('soak_pass',seconds=elapsed,cycles=cycle,logins=6*cycle,restarts=0,green_health=True,clean_logs=True)
             print(f'AGT_SOAK_PASS seconds={elapsed} cycles={cycle} logins={6*cycle} restarts=0 green_health=true clean_logs=true synthetic_mail_only=true',flush=True)
         except BaseException as exc:
+            if journal:journal.write('soak_failure',cycle=cycle,error_type=type(exc).__name__)
             print(f'AGT_SOAK_FAIL cycle={cycle} type={type(exc).__name__}',flush=True)
             raise
 
@@ -247,7 +309,35 @@ if __name__ == '__main__':
     parser.add_argument('binary')
     parser.add_argument('--seconds', type=int, default=3660)
     parser.add_argument('--cycle-seconds', type=int, default=132)
+    parser.add_argument('--journal-dir')
+    parser.add_argument('--linger',action='store_true')
     a = parser.parse_args()
     if a.seconds < 10 or a.cycle_seconds < 5:
         parser.error('minimum smoke values are 10s total and 5s per cycle')
-    main(a.binary,a.seconds,a.cycle_seconds)
+    os.umask(0o077)
+    journal=SoakJournal(a.journal_dir) if a.journal_dir else None
+    if journal and not journal.fresh:
+        previous=(journal.directory/'terminal.json').is_file()
+        journal.write('wrapper_reentered',previous_terminal=previous)
+        print(f'AGT_SOAK_WRAPPER_RESTART previous_terminal={str(previous).lower()}',flush=True)
+        if a.linger:
+            while True:time.sleep(30)
+        sys.exit(2)
+    def terminating(signum,frame):
+        if journal:journal.write('supervisor_signal',signal_number=signum)
+        raise SystemExit(128+signum)
+    for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,terminating)
+    code=0
+    try:
+        main(a.binary,a.seconds,a.cycle_seconds,journal)
+    except SystemExit as exc:
+        code=exc.code if isinstance(exc.code,int) else 1
+    except BaseException as exc:
+        print(f'AGT_SOAK_TOP_FAILURE type={type(exc).__name__}',flush=True)
+        code=1
+    if journal:journal.terminal(code)
+    print(f'AGT_SOAK_SCRIPT_EXIT_{code}',flush=True)
+    if a.linger and code<128:
+        # Keep the AGT supervisor from auto-restarting a completed test.
+        while True:time.sleep(30)
+    sys.exit(code)
