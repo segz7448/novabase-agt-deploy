@@ -17,8 +17,8 @@ import zipfile
 CHECKED = {
     'collections': (('_collections',), 44),
     'chat_users': (('chat_users', 'chatusers', 'users'), 3),
-    'messages': (('messages', 'chat_messages', 'chatmessages'), 1),
-    'conversations': (('conversations', 'chat_conversations', 'chatconversations'), 1),
+    'messages': (('chat_messages', 'chatmessages', 'messages'), 1),
+    'conversations': (('chat_conversations', 'chatconversations', 'conversations'), 1),
     'superusers': (('_superusers',), 2),
 }
 MAX_ZIP_BYTES = 2 * 1024**3
@@ -84,7 +84,11 @@ def counts(dbpath, *, match_expected=True):
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         out = {}
         for label, (options, expected) in CHECKED.items():
-            matches = [t for t in options if t in tables]
+            # Prefer the app-specific chat collection over NovaBase's generic
+            # default collection when both exist. Multiple app-specific matches
+            # still fail closed; never silently select a lookalike.
+            named = [t for t in options[:-1] if t in tables]
+            matches = named or ([options[-1]] if options[-1] in tables else [])
             if len(matches) != 1:
                 raise ValueError('ambiguous_table_for_'+label)
             # Only allowlisted identifiers can get here; no record values leave the process.
