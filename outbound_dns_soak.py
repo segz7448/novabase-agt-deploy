@@ -2,6 +2,7 @@
 """One-process AGT DNS resilience soak. Uses only loopback test fixtures."""
 import argparse
 import contextlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -12,6 +13,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
 
 from smoke import HOST, Instance, expect
 from outbound_dns_smoke import SMTP, ephemeral_port, start_server, wait_for
@@ -97,6 +100,30 @@ class ResolverFixture:
         return header + packet[12:i+4] + record
 
 
+def submit_fixture_mail(port, path, email_address, health, *, wait=time.sleep, clock=time.monotonic):
+    """Keep the real auth guard in place. A 429 is not an SMTP attempt."""
+    opener=build_opener(ProxyHandler({}))
+    body=json.dumps({'email':email_address}).encode()
+    url=f'http://{HOST}:{port}/api/collections/users/{path}'
+    for attempt in range(2):
+        try:
+            req=Request(url, data=body, headers={'Content-Type':'application/json'}, method='POST')
+            with opener.open(req,timeout=6) as response:
+                expect(response.status==204,'fixture mail HTTP status was not 204')
+            return
+        except HTTPError as err:
+            with err:
+                retry=err.headers.get('Retry-After','')
+                if err.code!=429 or attempt!=0 or not retry.isascii() or not retry.isdigit() or not 1<=int(retry)<=600:
+                    raise RuntimeError(f'fixture mail request rejected HTTP {err.code}') from None
+            deadline=clock()+int(retry)+.05
+            print(f'AGT_SOAK_AUTHGUARD respected_retry_after={retry}',flush=True)
+            while clock()<deadline:
+                health()
+                remaining=deadline-clock()
+                if remaining>0:wait(min(5,remaining))
+
+
 def main(binary, seconds, cycle_seconds):
     binary = Path(binary).resolve(strict=True)
     with contextlib.ExitStack() as scope:
@@ -160,7 +187,7 @@ def main(binary, seconds, cycle_seconds):
             record(address)
             with smtp.lock:
                 smtp.fail_once.add(address)
-            api.request('POST',f'/api/collections/users/{path}',{'email':address},status=204)
+            submit_fixture_mail(api.port,path,address,health)
             def got_mail():
                 health()
                 with smtp.lock:
@@ -219,7 +246,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary')
     parser.add_argument('--seconds', type=int, default=3660)
-    parser.add_argument('--cycle-seconds', type=int, default=120)
+    parser.add_argument('--cycle-seconds', type=int, default=132)
     a = parser.parse_args()
     if a.seconds < 10 or a.cycle_seconds < 5:
         parser.error('minimum smoke values are 10s total and 5s per cycle')
